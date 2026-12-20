@@ -85,8 +85,8 @@ one machine.
 The branches on a unit of the Arm architecture's PMU (`armv8_*`,
 `armv9_*`) are the exception. There the kernel maps the branch misses
 to `BR_MIS_PRED`, which counts the mispredictions of branches run
-speculatively, retired or not, and before Linux 6.12 the branches to
-`PC_WRITE_RETIRED`, taken branches alone, wherever the core has it
+speculatively, retired or not, and from Linux 4.9 to 6.11 the branches
+to `PC_WRITE_RETIRED`, taken branches alone, wherever the core has it
 (6.4 to 6.11 take `BR_RETIRED` only on a core without it). The set
 counts there the architecture's retired events instead: `BR_RETIRED`
 (0x21), every branch retired, and `BR_MIS_PRED_RETIRED` (0x22), those
@@ -435,10 +435,11 @@ compile time.
 - **The levels of the cache by name** (`PERF_TYPE_HW_CACHE`, the first
   level and the last). Their meaning is the same on every processor,
   but many cores of Arm have no event for the last level.
-- **The generic events of the branches on Arm.** Their misses count
-  mispredictions of branches never retired, and before Linux 6.12
-  their branches are taken branches alone on most cores: a count
-  would change with the kernel, not with the code.
+- **The generic events of the branches on Arm's PMU.** On
+  `armv8_*`/`armv9_*` their misses count mispredictions of branches
+  never retired, and from Linux 4.9 to 6.11 their branches are taken
+  branches alone on most cores: a count would change with the kernel,
+  not with the code. Apple's driver maps them to retired events.
 
 ## Limitations
 
