@@ -243,14 +243,32 @@ impl<S: PerfSys> Perf<S> {
     }
 
     /// Plan a set other than the basic one, on the kinds of cores of the
-    /// basic one; return the number of descriptors.
+    /// basic one; return the number of descriptors. A set of branches
+    /// whose units lack their events is refused here, before any
+    /// descriptor is taken for it.
     pub fn plan_set(&mut self, set: Set) -> Result<u32, Error> {
         let plan = self.plan.ok_or(Error::new(Status::Internal))?;
         if set == Set::Basic {
             return self.set_plan(plan);
         }
+        if set == Set::Branches && plan.branches == Branches::Missing {
+            return Err(Error::new(Status::EventsNotCounted));
+        }
         let n = self.list(set)?;
         Ok(descriptors(&plan, n))
+    }
+
+    /// Take the events of the branches from the rule applied again when
+    /// the set of branches is planned, so that a failure to read them
+    /// fails that statement alone. The kinds of cores must be those the
+    /// basic set opened on.
+    pub fn replan_branches(&mut self, now: Plan) -> Result<(), Error> {
+        let plan = self.plan.as_mut().ok_or(Error::new(Status::Internal))?;
+        if (now.typed, now.count, now.types) != (plan.typed, plan.count, plan.types) {
+            return Err(Error::new(Status::CoresNotCovered));
+        }
+        plan.branches = now.branches;
+        Ok(())
     }
 
     /// List the threads for a set; return how many. The opening needs
@@ -485,13 +503,17 @@ fn descriptors(plan: &Plan, threads: usize) -> u32 {
 
 impl<S: PerfSys> Backend for Perf<S> {
     fn plan(&mut self, sysfs: &CStr, set: Set) -> Result<u32, Error> {
-        if set != Set::Basic {
+        if set == Set::Cache {
             return self.plan_set(set);
         }
         let fs = LibcFs {
             root: sysfs.to_bytes(),
         };
         let plan = sysfs::discover(&fs, self.sys.uniform_cores()).map_err(Error::new)?;
+        if set == Set::Branches {
+            self.replan_branches(plan)?;
+            return self.plan_set(set);
+        }
         self.set_plan(plan)
     }
 

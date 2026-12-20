@@ -17,11 +17,11 @@
 //! The rule also picks the events of the branches ([`Branches`]). On a
 //! unit of the Arm architecture's PMU, named `armv8_*` or `armv9_*`,
 //! the kernel's generic events do not count retired branches: its
-//! branch misses are the speculative `BR_MIS_PRED`, and its branches
-//! were taken branches alone before Linux 6.12. The set of branches
-//! there counts the architecture's retired events, which the kernel
-//! lists in the unit's `events/` only when the core has them, and is
-//! not counted on a core without them.
+//! branch misses are the speculative `BR_MIS_PRED`, and before Linux
+//! 6.12 its branches are taken branches alone on a core that counts
+//! those. The set of branches there counts the architecture's retired
+//! events, which the kernel lists in the unit's `events/` only when the
+//! core has them, and is not counted on a core without them.
 
 use crate::Status;
 
