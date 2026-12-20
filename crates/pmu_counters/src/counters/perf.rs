@@ -2,8 +2,9 @@
 //! process and each kind of cores, one group of the two perf events of
 //! the set, on that thread and any CPU, in user space only. The basic
 //! set counts instructions and cycles; the others, opened only when a
-//! statement asks for them, the branches and the cache with the
-//! kernel's generic events.
+//! statement asks for them, the branches and the cache, all with the
+//! kernel's generic events but the branches on the Arm architecture's
+//! PMU, which are its retired events ([`crate::sysfs::Branches`]).
 //!
 //! The threads of a set are those that run when it opens, listed once.
 //! Every event is inherited: a thread or a process that a counted
@@ -30,13 +31,13 @@
 use core::ffi::CStr;
 
 use super::perf_abi::{
-    self, FLAG_INHERIT, PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES,
-    PERF_COUNT_HW_CACHE_MISSES, PERF_COUNT_HW_CACHE_REFERENCES, PERF_COUNT_HW_CPU_CYCLES,
-    PERF_COUNT_HW_INSTRUCTIONS, PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP,
-    PerfEventAttr,
+    self, ARM_BR_MIS_PRED_RETIRED, ARM_BR_RETIRED, Event, FLAG_INHERIT,
+    PERF_COUNT_HW_BRANCH_INSTRUCTIONS, PERF_COUNT_HW_BRANCH_MISSES, PERF_COUNT_HW_CACHE_MISSES,
+    PERF_COUNT_HW_CACHE_REFERENCES, PERF_COUNT_HW_CPU_CYCLES, PERF_COUNT_HW_INSTRUCTIONS,
+    PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PERF_IOC_FLAG_GROUP, PerfEventAttr,
 };
 use super::{Backend, SETS, Set};
-use crate::sysfs::{self, LibcFs, MAX_KINDS, Plan};
+use crate::sysfs::{self, Branches, LibcFs, MAX_KINDS, Plan};
 use crate::{Error, Status};
 
 /// The calls of the system the counters make. Errors are `errno`.
@@ -61,15 +62,34 @@ pub trait PerfSys {
     }
 }
 
-/// The two events of a set: the leader of each group and its member.
-pub const fn events_of(set: Set) -> (u64, u64) {
-    match set {
-        Set::Basic => (PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES),
-        Set::Branches => (
+/// The two events of a group of a set on the kind of cores `kind` of a
+/// plan: the leader and its member. The kernel's generic events name
+/// the unit of the kind when the plan is typed; the retired branches of
+/// the Arm architecture always name it, as raw events do. A set of
+/// branches whose units lack them is not counted.
+pub fn events_of(set: Set, plan: &Plan, kind: usize) -> Result<(Event, Event), Error> {
+    let unit = plan.types.get(kind).copied();
+    let generic = |id| Event::Hardware {
+        id,
+        unit: if plan.typed { unit } else { None },
+    };
+    let pair = |first, second| (generic(first), generic(second));
+    match (set, plan.branches) {
+        (Set::Basic, _) => Ok(pair(PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES)),
+        (Set::Cache, _) => Ok(pair(
+            PERF_COUNT_HW_CACHE_REFERENCES,
+            PERF_COUNT_HW_CACHE_MISSES,
+        )),
+        (Set::Branches, Branches::Generic) => Ok(pair(
             PERF_COUNT_HW_BRANCH_INSTRUCTIONS,
             PERF_COUNT_HW_BRANCH_MISSES,
-        ),
-        Set::Cache => (PERF_COUNT_HW_CACHE_REFERENCES, PERF_COUNT_HW_CACHE_MISSES),
+        )),
+        (Set::Branches, Branches::Retired) => {
+            let unit = unit.ok_or(Error::new(Status::Internal))?;
+            let raw = |code| Event::Raw { code, unit };
+            Ok((raw(ARM_BR_RETIRED), raw(ARM_BR_MIS_PRED_RETIRED)))
+        }
+        (Set::Branches, Branches::Missing) => Err(Error::new(Status::EventsNotCounted)),
     }
 }
 
@@ -292,15 +312,9 @@ impl<S: PerfSys> Perf<S> {
     /// refused. A kernel that refuses inheritance with reads of a group
     /// says EINVAL to the first leader of the process; another EINVAL
     /// without it is an error of its own. The error is `errno`.
-    fn open_event(
-        &mut self,
-        event: u64,
-        unit: Option<u32>,
-        tid: i32,
-        group_fd: i32,
-    ) -> Result<i32, i32> {
+    fn open_event(&mut self, event: Event, tid: i32, group_fd: i32) -> Result<i32, i32> {
         let leader = group_fd == -1;
-        let mut attr = perf_abi::attr(event, unit, leader);
+        let mut attr = perf_abi::attr(event, leader);
         if !self.inherit {
             attr.flags &= !FLAG_INHERIT;
         }
@@ -319,11 +333,11 @@ impl<S: PerfSys> Perf<S> {
         }
     }
 
-    /// Open a group of a set on the thread `tid`; the error is `errno`.
-    fn open_group(&mut self, set: Set, unit: Option<u32>, tid: i32) -> Result<Group, i32> {
-        let (first, second) = events_of(set);
-        let leader = self.open_event(first, unit, tid, -1)?;
-        match self.open_event(second, unit, tid, leader) {
+    /// Open a group of two events on the thread `tid`; the error is
+    /// `errno`.
+    fn open_group(&mut self, (first, second): (Event, Event), tid: i32) -> Result<Group, i32> {
+        let leader = self.open_event(first, tid, -1)?;
+        match self.open_event(second, tid, leader) {
             Ok(member) => Ok(Group { leader, member }),
             Err(e) => {
                 self.sys.close(leader);
@@ -370,18 +384,14 @@ impl<S: PerfSys> Perf<S> {
             .copied()
             .ok_or(Error::new(Status::Internal))?;
         for kind in 0..self.count() {
-            let unit = if plan.typed {
-                plan.types.get(kind).copied()
-            } else {
-                None
-            };
-            let g = match self.open_group(set, unit, tid) {
+            let events = events_of(set, plan, kind)?;
+            let g = match self.open_group(events, tid) {
                 Ok(g) => g,
                 Err(libc::ESRCH) => {
                     self.close_thread(set, index);
                     return Ok(());
                 }
-                Err(e) => return Err(open_error_of(set, e, unit.is_some())),
+                Err(e) => return Err(open_error_of(set, e, events.0.names_unit())),
             };
             match self
                 .sets

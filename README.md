@@ -65,6 +65,10 @@ pg_stat_kcache for that), systems other than Linux and macOS.
   level on Intel, the second on AMD, the first on Arm. Compare them on
   one machine only. They change from run to run more than
   instructions do: they explain a difference rather than decide it.
+- On a core of the Arm architecture the branches are its retired
+  events, `BR_RETIRED` and `BR_MIS_PRED_RETIRED`, not the kernel's
+  generic ones, whose misses there are speculative. A core without
+  them, as Cortex-A53 and A72, does not count the branches.
 - Each pair of events takes two hardware counters of a core while a
   statement counts it, and a core has few: `branches` or `cache` needs
   four free, `full` six. AMD processors have six and Intel ones with
@@ -128,7 +132,8 @@ runs:
 - 0A000: there are no counters, as in many virtual machines, the
   kinds of cores of the processor cannot all be counted, the process
   runs more than 64 threads, or the system cannot count the branches
-  or the cache asked for, as macOS;
+  or the cache asked for, as macOS, or a core of Arm without retired
+  branches;
 - 53000: no free hardware counter or file descriptor, or a counter
   lost while the statement ran.
 

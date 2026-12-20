@@ -23,7 +23,7 @@ use pmu_counters::counters::perf_abi::{
     PERF_EVENT_IOC_DISABLE, PERF_EVENT_IOC_ENABLE, PerfEventAttr,
 };
 use pmu_counters::counters::{ALL_SETS, Backend, Counters, Counts, SETS, Set, sets_in};
-use pmu_counters::sysfs::{self, Fs, MAX_KINDS, Malformed, Plan};
+use pmu_counters::sysfs::{self, Branches, Fs, MAX_KINDS, Malformed, Plan};
 use pmu_counters::{Error, Status};
 
 // ---------------------------------------------------------------------
@@ -61,6 +61,10 @@ struct Unit {
     cpus: BTreeSet<u32>,
     /// None: the file type cannot be read.
     unit_type: Option<u32>,
+    /// The prefix of the name: none, `armv8_` or `armv9_`.
+    arm: Option<&'static str>,
+    /// Whether events/ lists `br_retired` and `br_mis_pred_retired`.
+    retired: (bool, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +131,15 @@ fn machine() -> impl Strategy<Value = Machine> {
                     // Processors offline that a unit lists too.
                     prop::collection::vec(prop::collection::btree_set(96u32..128, 0..3), kinds),
                     Just((seed, online_readable, listable, uniform, newline, kinds)),
+                    // The names of the units: of no Arm PMU, of one, or
+                    // either, by unit; and the retired branches each lists.
+                    (
+                        0u8..4,
+                        prop::collection::vec(
+                            (prop::bool::weighted(0.8), prop::bool::weighted(0.8)),
+                            kinds,
+                        ),
+                    ),
                 )
             },
         )
@@ -137,11 +150,18 @@ fn machine() -> impl Strategy<Value = Machine> {
                 types,
                 extra,
                 (seed, online_readable, listable, uniform, newline, kinds),
+                (names, retired),
             )| {
                 let mut units: Vec<Unit> = (0..kinds)
                     .map(|k| Unit {
                         cpus: extra[k].clone(),
                         unit_type: types[k],
+                        arm: match (names, k % 2) {
+                            (0, _) | (3, 0) => None,
+                            (1, _) => Some("armv8_"),
+                            _ => Some("armv9_"),
+                        },
+                        retired: retired[k],
                     })
                     .collect();
                 for (&cpu, &k) in online.iter().zip(owner.iter()) {
@@ -179,12 +199,25 @@ fn sysfs_of(m: &Machine) -> MemFs {
         names.push(name.to_vec());
     }
     for (k, unit) in m.units.iter().enumerate() {
-        let name = format!("cpu_kind{k}").into_bytes();
+        let name = format!("{}cpu_kind{k}", unit.arm.unwrap_or("")).into_bytes();
         let path = |file: &str| [DEVICES, b"/", &name, b"/", file.as_bytes()].concat();
         fs.files
             .insert(path("cpus"), render(&unit.cpus, m.cuts[k], m.newline));
         if let Some(t) = unit.unit_type {
             fs.files.insert(path("type"), format!("{t}\n").into_bytes());
+        }
+        // A unit of any sort may list the events; only those of an Arm
+        // PMU are read.
+        let (br, mis) = unit.retired;
+        if br {
+            fs.files
+                .insert(path("events/br_retired"), b"event=0x0021\n".to_vec());
+        }
+        if mis {
+            fs.files.insert(
+                path("events/br_mis_pred_retired"),
+                b"event=0x0022\n".to_vec(),
+            );
         }
         names.push(name);
     }
@@ -214,6 +247,7 @@ fn model(m: &Machine) -> Result<Plan, Status> {
         typed: false,
         count: 0,
         types: [0; MAX_KINDS],
+        branches: Branches::Generic,
     };
     if units.is_empty() {
         return match m.uniform {
@@ -234,6 +268,17 @@ fn model(m: &Machine) -> Result<Plan, Status> {
     }
     plan.typed = units.len() > 1;
     plan.count = units.len();
+    let of = |u: &Unit| match u.arm {
+        None => Branches::Generic,
+        Some(_) if u.retired == (true, true) => Branches::Retired,
+        Some(_) => Branches::Missing,
+    };
+    let first = of(units[0]);
+    plan.branches = if units.iter().all(|u| of(u) == first) {
+        first
+    } else {
+        Branches::Missing
+    };
     Ok(plan)
 }
 
@@ -555,6 +600,7 @@ fn plan_of(count: usize, typed: bool) -> Plan {
         typed,
         count,
         types: [8, 9, 10, 11],
+        branches: Branches::Generic,
     }
 }
 
@@ -913,7 +959,10 @@ fn a_set_opens_its_own_events_after_the_basic_one() {
         perf.open(set).unwrap();
         let opened = &perf.sys().opened[before..];
         assert_eq!(opened.len(), 4);
-        let (first, second) = events_of(set);
+        let (first, second) = match set {
+            Set::Branches => (4, 5),
+            _ => (2, 3),
+        };
         for (g, pair) in opened.chunks(2).enumerate() {
             let unit = (8 + g as u64) << 32;
             assert_eq!(pair[0].0.config, first | unit);
@@ -929,15 +978,116 @@ fn a_set_opens_its_own_events_after_the_basic_one() {
         }
         assert_eq!(perf.sys().open.len(), 8);
     }
+}
+
+/// A Perf with the basic set open over `count` kinds of cores whose
+/// branches are `branches`, on the thread 7.
+fn basic_open_with(count: usize, branches: Branches) -> Perf<FakeSys> {
+    let mut perf = Perf::with(FakeSys {
+        list: Some(Ok(vec![7])),
+        ..FakeSys::default()
+    });
+    perf.set_plan(Plan {
+        branches,
+        ..plan_of(count, count > 1)
+    })
+    .unwrap();
+    perf.open(Set::Basic).unwrap();
+    perf
+}
+
+#[test]
+fn the_branches_of_an_arm_pmu_are_its_retired_events() {
+    // One unit too: a raw event names its unit by the type even where
+    // the generic events name none.
+    for count in [1, 2] {
+        let mut perf = basic_open_with(count, Branches::Retired);
+        let before = perf.sys().opened.len();
+        perf.plan_set(Set::Branches).unwrap();
+        perf.open(Set::Branches).unwrap();
+        let opened = &perf.sys().opened[before..];
+        assert_eq!(opened.len(), 2 * count);
+        for (g, pair) in opened.chunks(2).enumerate() {
+            assert_eq!((pair[0].0.type_, pair[0].0.config), (8 + g as u32, 0x21));
+            assert_eq!((pair[1].0.type_, pair[1].0.config), (8 + g as u32, 0x22));
+            assert_eq!(pair[0].0.flags, LEADER_FLAGS);
+            assert_eq!(pair[1].0.flags, MEMBER_FLAGS);
+            assert_eq!(pair[0].2, -1);
+            assert!(pair[1].2 >= 0, "the member joins its leader");
+        }
+        // The other sets keep the generic events.
+        perf.plan_set(Set::Cache).unwrap();
+        perf.open(Set::Cache).unwrap();
+        let cache = perf.sys().opened.last().unwrap();
+        assert_eq!(cache.0.type_, 0);
+        assert_eq!(cache.0.config & 0xffff_ffff, 3);
+    }
+}
+
+#[test]
+fn an_arm_pmu_without_retired_branches_counts_none() {
+    for count in [1, 2] {
+        let mut perf = basic_open_with(count, Branches::Missing);
+        let open = perf.sys().open.clone();
+        perf.plan_set(Set::Branches).unwrap();
+        assert_eq!(
+            perf.open(Set::Branches).unwrap_err().status,
+            Status::EventsNotCounted
+        );
+        // Nothing of the set is left open, and the basic set still reads.
+        assert_eq!(perf.sys().open, open);
+        perf.enable(Set::Basic).unwrap();
+        perf.read(Set::Basic).unwrap();
+    }
+}
+
+#[test]
+fn every_set_has_its_events() {
+    use pmu_counters::counters::perf_abi::Event;
+    let plan = plan_of(2, true);
+    let hw = |id| Event::Hardware { id, unit: Some(9) };
+    assert_eq!(events_of(Set::Basic, &plan, 1), Ok((hw(1), hw(0))));
     assert_eq!(
-        events_of(Set::Branches),
-        (4, 5),
+        events_of(Set::Branches, &plan, 1),
+        Ok((hw(4), hw(5))),
         "PERF_COUNT_HW_BRANCH_INSTRUCTIONS and PERF_COUNT_HW_BRANCH_MISSES"
     );
     assert_eq!(
-        events_of(Set::Cache),
-        (2, 3),
+        events_of(Set::Cache, &plan, 1),
+        Ok((hw(2), hw(3))),
         "PERF_COUNT_HW_CACHE_REFERENCES and PERF_COUNT_HW_CACHE_MISSES"
+    );
+    let untyped = plan_of(1, false);
+    assert_eq!(
+        events_of(Set::Basic, &untyped, 0),
+        Ok((
+            Event::Hardware { id: 1, unit: None },
+            Event::Hardware { id: 0, unit: None }
+        ))
+    );
+    let arm = Plan {
+        branches: Branches::Retired,
+        ..untyped
+    };
+    assert_eq!(
+        events_of(Set::Branches, &arm, 0),
+        Ok((
+            Event::Raw {
+                code: 0x21,
+                unit: 8
+            },
+            Event::Raw {
+                code: 0x22,
+                unit: 8
+            }
+        )),
+        "BR_RETIRED and BR_MIS_PRED_RETIRED on the unit's type"
+    );
+    assert_eq!(
+        events_of(Set::Branches, &arm, MAX_KINDS)
+            .unwrap_err()
+            .status,
+        Status::Internal
     );
 }
 
