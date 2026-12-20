@@ -13,6 +13,15 @@
 //! and the units must cover the processors online,
 //! `devices/system/cpu/online`. Nothing here is specific to Linux but
 //! the paths, so it is built and tested everywhere.
+//!
+//! The rule also picks the events of the branches ([`Branches`]). On a
+//! unit of the Arm architecture's PMU, named `armv8_*` or `armv9_*`,
+//! the kernel's generic events do not count retired branches: its
+//! branch misses are the speculative `BR_MIS_PRED`, and its branches
+//! were taken branches alone before Linux 6.12. The set of branches
+//! there counts the architecture's retired events, which the kernel
+//! lists in the unit's `events/` only when the core has them, and is
+//! not counted on a core without them.
 
 use crate::Status;
 
@@ -136,13 +145,29 @@ fn trim_end(text: &[u8]) -> &[u8] {
     text.get(..end).unwrap_or(&[])
 }
 
+/// The events of the set of branches the units offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branches {
+    /// The kernel's generic events: no unit is of the Arm architecture's
+    /// PMU.
+    Generic,
+    /// The Arm architecture's retired events, on the type of each unit:
+    /// every unit is of its PMU and lists both.
+    Retired,
+    /// None: a unit of the Arm architecture's PMU lacks a retired event,
+    /// or the units are of both sorts.
+    Missing,
+}
+
 /// The groups to open: `count` of them, each with the type of its unit
-/// when `typed`.
+/// when `typed`; `types` holds the type of each unit found, of one
+/// too. `branches` is how the set of branches counts on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub typed: bool,
     pub count: usize,
     pub types: [u32; MAX_KINDS],
+    pub branches: Branches,
 }
 
 /// The files the rule reads. Paths are relative to the root of sysfs
@@ -206,6 +231,26 @@ fn read_type(fs: &dyn Fs, name: &[u8]) -> Result<u32, Malformed> {
     parse_u32(trim_end(buf.get(..n).ok_or(Malformed)?))
 }
 
+/// The events of the branches a unit offers, by its name and the files
+/// of its `events/`.
+fn branches_of(fs: &dyn Fs, name: &[u8]) -> Branches {
+    if !(name.starts_with(b"armv8_") || name.starts_with(b"armv9_")) {
+        return Branches::Generic;
+    }
+    let listed = |event: &[u8]| {
+        // A file such as `event=0x0021`, with a newline.
+        let mut buf = [0u8; 64];
+        Path::new(&[DEVICES, b"/", name, b"/events/", event])
+            .and_then(|path| fs.read(path.as_bytes(), &mut buf))
+            .is_ok()
+    };
+    if listed(b"br_retired") && listed(b"br_mis_pred_retired") {
+        Branches::Retired
+    } else {
+        Branches::Missing
+    }
+}
+
 /// Apply the rule. `uniform` is what the processor says of its cores:
 /// one kind (`Some(true)`), several (`Some(false)`), or nothing, as
 /// processors other than x86 say.
@@ -214,9 +259,11 @@ pub fn discover(fs: &dyn Fs, uniform: Option<bool>) -> Result<Plan, Status> {
         typed: false,
         count: 0,
         types: [0; MAX_KINDS],
+        branches: Branches::Generic,
     };
     let mut covered = CpuSet::<{ MAX_CPUS / 64 }>::new();
     let mut units = 0usize;
+    let mut branches: Option<Branches> = None;
     // A unit whose cpus cannot be read is not a unit of cores; one whose
     // type cannot be read is left out, and the check of coverage below
     // then fails if its processors are online.
@@ -230,6 +277,11 @@ pub fn discover(fs: &dyn Fs, uniform: Option<bool>) -> Result<Plan, Status> {
         if let Some(slot) = plan.types.get_mut(units) {
             *slot = t;
         }
+        let b = branches_of(fs, name);
+        branches = Some(match branches {
+            Some(seen) if seen != b => Branches::Missing,
+            _ => b,
+        });
         units = units.saturating_add(1);
         covered.union(&cpus);
     });
@@ -251,6 +303,7 @@ pub fn discover(fs: &dyn Fs, uniform: Option<bool>) -> Result<Plan, Status> {
     }
     plan.typed = units > 1;
     plan.count = units;
+    plan.branches = branches.unwrap_or(Branches::Generic);
     Ok(plan)
 }
 

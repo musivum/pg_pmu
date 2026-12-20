@@ -34,6 +34,13 @@ pub const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5;
 /// `config` of a hardware event, since Linux 5.13 on Intel.
 pub const PERF_PMU_TYPE_SHIFT: u32 = 32;
 
+/// The common events of the PMU of the Arm architecture (PMUv3) for the
+/// branches: branches architecturally executed, taken or not, and of
+/// those the ones mispredicted. Raw codes, in `config` of an event whose
+/// type is that of the unit.
+pub const ARM_BR_RETIRED: u64 = 0x21;
+pub const ARM_BR_MIS_PRED_RETIRED: u64 = 0x22;
+
 pub const PERF_FORMAT_GROUP: u64 = 1 << 3;
 
 pub const FLAG_DISABLED: u64 = 1 << 0;
@@ -60,15 +67,39 @@ pub const LEADER_FLAGS: u64 =
 /// that of its leader.
 pub const MEMBER_FLAGS: u64 = FLAG_INHERIT | FLAG_EXCLUDE_KERNEL | FLAG_EXCLUDE_HV;
 
-/// The attributes of an event of a group: `event` is the hardware
-/// event, `unit` the type of a kind of cores or `None` for any.
-pub const fn attr(event: u64, unit: Option<u32>, leader: bool) -> PerfEventAttr {
-    let config = match unit {
-        Some(t) => event | ((t as u64) << PERF_PMU_TYPE_SHIFT),
-        None => event,
+/// An event of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// One of the kernel's generic hardware events, `PERF_COUNT_HW_*`,
+    /// on the unit of a kind of cores, by its type, or on any with
+    /// `None`.
+    Hardware { id: u64, unit: Option<u32> },
+    /// An event in the codes of a unit, which the type names.
+    Raw { code: u64, unit: u32 },
+}
+
+impl Event {
+    /// Whether the event names a unit, which makes an error of its
+    /// opening one of that kind of cores.
+    pub const fn names_unit(self) -> bool {
+        matches!(
+            self,
+            Event::Hardware { unit: Some(_), .. } | Event::Raw { .. }
+        )
+    }
+}
+
+/// The attributes of an event of a group.
+pub const fn attr(event: Event, leader: bool) -> PerfEventAttr {
+    let (type_, config) = match event {
+        Event::Hardware { id, unit: Some(t) } => {
+            (PERF_TYPE_HARDWARE, id | ((t as u64) << PERF_PMU_TYPE_SHIFT))
+        }
+        Event::Hardware { id, unit: None } => (PERF_TYPE_HARDWARE, id),
+        Event::Raw { code, unit } => (unit, code),
     };
     PerfEventAttr {
-        type_: PERF_TYPE_HARDWARE,
+        type_,
         size: PERF_ATTR_SIZE_VER0,
         config,
         sample_period: 0,
@@ -103,8 +134,24 @@ mod tests {
 
     #[test]
     fn unit_goes_in_the_high_half() {
-        let a = attr(PERF_COUNT_HW_INSTRUCTIONS, Some(8), true);
-        assert_eq!(a.config, (8u64 << 32) | 1);
-        assert_eq!(attr(PERF_COUNT_HW_CPU_CYCLES, None, false).config, 0);
+        let hw = |id, unit| Event::Hardware { id, unit };
+        let a = attr(hw(PERF_COUNT_HW_INSTRUCTIONS, Some(8)), true);
+        assert_eq!((a.type_, a.config), (PERF_TYPE_HARDWARE, (8u64 << 32) | 1));
+        assert_eq!(attr(hw(PERF_COUNT_HW_CPU_CYCLES, None), false).config, 0);
+    }
+
+    #[test]
+    fn a_raw_event_takes_the_type_of_its_unit() {
+        let a = attr(
+            Event::Raw {
+                code: ARM_BR_RETIRED,
+                unit: 10,
+            },
+            true,
+        );
+        assert_eq!((a.type_, a.config), (10, 0x21));
+        assert_eq!(a.flags, LEADER_FLAGS);
+        assert!(Event::Raw { code: 0, unit: 10 }.names_unit());
+        assert!(!Event::Hardware { id: 0, unit: None }.names_unit());
     }
 }
