@@ -1034,10 +1034,6 @@ fn an_arm_pmu_without_retired_branches_counts_none() {
             perf.plan_set(Set::Branches).unwrap_err().status,
             Status::EventsNotCounted
         );
-        assert_eq!(
-            perf.open(Set::Branches).unwrap_err().status,
-            Status::EventsNotCounted
-        );
         // Nothing of the set was opened, and the basic set still reads.
         assert_eq!(perf.sys().opened.len(), opened);
         perf.enable(Set::Basic).unwrap();
@@ -1119,6 +1115,63 @@ fn every_set_has_its_events() {
             .status,
         Status::Internal
     );
+    let missing = Plan {
+        branches: Branches::Missing,
+        ..untyped
+    };
+    assert_eq!(
+        events_of(Set::Branches, &missing, 0).unwrap_err().status,
+        Status::EventsNotCounted
+    );
+    assert!(events_of(Set::Cache, &missing, 0).is_ok());
+}
+
+/// A tree of sysfs on disk with one unit of an Arm PMU, type 8, over
+/// processors 0 and 1, which lists the retired branches when `listed`.
+fn arm_sysfs(root: &std::path::Path, listed: bool) {
+    use std::fs;
+    let unit = root.join("bus/event_source/devices/armv8_pmuv3_0");
+    fs::create_dir_all(unit.join("events")).unwrap();
+    fs::create_dir_all(root.join("devices/system/cpu")).unwrap();
+    fs::write(unit.join("cpus"), "0-1\n").unwrap();
+    fs::write(unit.join("type"), "8\n").unwrap();
+    fs::write(root.join("devices/system/cpu/online"), "0-1\n").unwrap();
+    for (name, code) in [("br_retired", 0x21), ("br_mis_pred_retired", 0x22)] {
+        let file = unit.join("events").join(name);
+        if listed {
+            fs::write(file, format!("event=0x{code:04x}\n")).unwrap();
+        } else {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
+#[test]
+fn the_backend_reads_the_events_of_the_branches_each_time_it_plans() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::env::temp_dir().join(format!("pg_pmu_sysfs_{}", std::process::id()));
+    let sysfs = CString::new(root.as_os_str().as_bytes()).unwrap();
+    arm_sysfs(&root, false);
+    let mut perf = Perf::with(FakeSys {
+        list: Some(Ok(vec![7])),
+        ..FakeSys::default()
+    });
+    assert_eq!(Backend::plan(&mut perf, &sysfs, Set::Basic), Ok(2));
+    perf.open(Set::Basic).unwrap();
+    assert_eq!(
+        Backend::plan(&mut perf, &sysfs, Set::Branches)
+            .unwrap_err()
+            .status,
+        Status::EventsNotCounted
+    );
+    // The files read the next time: the set counts on the unit's type.
+    arm_sysfs(&root, true);
+    assert_eq!(Backend::plan(&mut perf, &sysfs, Set::Branches), Ok(2));
+    perf.open(Set::Branches).unwrap();
+    let last = perf.sys().opened.last().unwrap();
+    assert_eq!((last.0.type_, last.0.config), (8, 0x22));
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
