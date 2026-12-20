@@ -65,7 +65,8 @@ pg_stat_kcache for that), systems other than Linux and macOS.
   level on Intel, the second on AMD, the first on Arm. Compare them on
   one machine only. They change from run to run more than
   instructions do: they explain a difference rather than decide it.
-- On a core of the Arm architecture the branches are its retired
+- On a core whose PMU is of the Arm architecture (`armv8_*` or
+  `armv9_*` in sysfs; not Apple's) the branches are its retired
   events, `BR_RETIRED` and `BR_MIS_PRED_RETIRED`, not the kernel's
   generic ones, whose misses there are speculative. A core without
   them, as Cortex-A53 and A72, does not count the branches.

@@ -85,16 +85,19 @@ one machine.
 The branches on a unit of the Arm architecture's PMU (`armv8_*`,
 `armv9_*`) are the exception. There the kernel maps the branch misses
 to `BR_MIS_PRED`, which counts the mispredictions of branches run
-speculatively, retired or not, and the branches to `PC_WRITE_RETIRED`,
-taken branches alone, before Linux 6.12. The set counts there the
-architecture's retired events instead: `BR_RETIRED` (0x21), every
-branch retired, and `BR_MIS_PRED_RETIRED` (0x22), those of them
-mispredicted, as raw events on the type of each unit. Both are
+speculatively, retired or not, and before Linux 6.12 the branches to
+`PC_WRITE_RETIRED`, taken branches alone, wherever the core has it
+(6.4 to 6.11 take `BR_RETIRED` only on a core without it). The set
+counts there the architecture's retired events instead: `BR_RETIRED`
+(0x21), every branch retired, and `BR_MIS_PRED_RETIRED` (0x22), those
+of them mispredicted, as raw events on the type of each unit. Both are
 optional in the architecture, and the kernel lists in a unit's
 `events/` only those its core has; a unit without them, as of
 Cortex-A53 and A72, makes the set one the system cannot count
-(`sysfs.rs`, `Branches`). Apple's cores under Linux keep the generic
-events, which their driver maps to retired ones.
+(`sysfs.rs`, `Branches`). The files are read again each time the set
+is planned, until it opens, so that a failure to read them fails one
+statement only. Apple's cores under Linux keep the generic events,
+which their driver maps to retired ones.
 
 Each set has groups of its own, so that a machine with
 few free counters still counts instructions when it cannot count the
@@ -433,9 +436,9 @@ compile time.
   level and the last). Their meaning is the same on every processor,
   but many cores of Arm have no event for the last level.
 - **The generic events of the branches on Arm.** Their misses count
-  mispredictions of branches never retired, and their branches were
-  taken branches alone before Linux 6.12: a count would change with
-  the kernel, not with the code.
+  mispredictions of branches never retired, and before Linux 6.12
+  their branches are taken branches alone on most cores: a count
+  would change with the kernel, not with the code.
 
 ## Limitations
 

@@ -1028,16 +1028,46 @@ fn the_branches_of_an_arm_pmu_are_its_retired_events() {
 fn an_arm_pmu_without_retired_branches_counts_none() {
     for count in [1, 2] {
         let mut perf = basic_open_with(count, Branches::Missing);
-        let open = perf.sys().open.clone();
-        perf.plan_set(Set::Branches).unwrap();
+        let opened = perf.sys().opened.len();
+        // Refused at its planning, before descriptors are taken for it.
+        assert_eq!(
+            perf.plan_set(Set::Branches).unwrap_err().status,
+            Status::EventsNotCounted
+        );
         assert_eq!(
             perf.open(Set::Branches).unwrap_err().status,
             Status::EventsNotCounted
         );
-        // Nothing of the set is left open, and the basic set still reads.
-        assert_eq!(perf.sys().open, open);
+        // Nothing of the set was opened, and the basic set still reads.
+        assert_eq!(perf.sys().opened.len(), opened);
         perf.enable(Set::Basic).unwrap();
         perf.read(Set::Basic).unwrap();
+    }
+}
+
+#[test]
+fn the_events_of_the_branches_are_read_again_until_the_set_opens() {
+    let mut perf = basic_open_with(2, Branches::Missing);
+    let again = |branches| Plan {
+        branches,
+        ..plan_of(2, true)
+    };
+    perf.replan_branches(again(Branches::Missing)).unwrap();
+    assert_eq!(
+        perf.plan_set(Set::Branches).unwrap_err().status,
+        Status::EventsNotCounted
+    );
+    // The files read the next time: the set counts.
+    perf.replan_branches(again(Branches::Retired)).unwrap();
+    assert_eq!(perf.plan_set(Set::Branches), Ok(4));
+    perf.open(Set::Branches).unwrap();
+    assert_eq!(perf.sys().opened.last().unwrap().0.config, 0x22);
+    // Other kinds of cores than the basic set's are refused.
+    for other in [plan_of(1, false), plan_of(3, true)] {
+        assert_eq!(
+            perf.replan_branches(other).unwrap_err().status,
+            Status::CoresNotCovered
+        );
     }
 }
 
